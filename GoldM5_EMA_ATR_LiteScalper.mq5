@@ -3,8 +3,8 @@
 //|              Lightweight EMA 5/13 + ATR scalper for XAUUSD M5   |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.22"
-#property description "Simple XAUUSD M5 scalper: EMA 5/13 closed-candle cross, MTF trend confirmation, session filter, ATR protection. Continuation-trend focused."
+#property version   "1.30"
+#property description "Production-ready XAUUSD M5 scalper: EMA 5/13 closed-candle cross, MTF trend confirmation, session filter, ATR protection. Optimized & stable."
 
 #include <Trade/Trade.mqh>
 
@@ -67,7 +67,7 @@ input int              InpCooldownMinutes          = 5;
 input int              InpMaxSpreadPoints          = 250;
 input int              InpDeviationPoints          = 50;
 input int              InpMaxTradeRetries          = 3;
-input int              InpTradeRetryDelayMs        = 200;
+input int              InpRetryDelayMs             = 50;
 input bool             InpEnableLogs               = false;
 
 //--- Anti consecutive loss protection
@@ -84,6 +84,7 @@ input int              InpSession1EndHour          = 16;
 input int              InpSession2StartHour        = 13;
 input int              InpSession2EndHour          = 22;
 
+//--- Indicator handles
 int      g_fastEmaHandle      = INVALID_HANDLE;
 int      g_slowEmaHandle      = INVALID_HANDLE;
 int      g_atrHandle          = INVALID_HANDLE;
@@ -95,16 +96,20 @@ int      g_lossResetFast1Handle = INVALID_HANDLE;
 int      g_lossResetSlow1Handle = INVALID_HANDLE;
 int      g_lossResetFast2Handle = INVALID_HANDLE;
 int      g_lossResetSlow2Handle = INVALID_HANDLE;
+
+//--- State tracking
 datetime g_lastBarTime        = 0;
 datetime g_lastEntryBarTime   = 0;
 datetime g_lastSignalBarTime  = 0;
 datetime g_cooldownUntil      = 0;
-datetime g_lastDealCheckTime  = 0;
-ulong    g_lastProcessedDealTicket = 0;
+datetime g_lastProcessedDealTime = 0;
 ENUM_SIGNAL g_lastEntrySignal = SIGNAL_NONE;
-int g_consecutiveLosses = 0;
+
+//--- Anti-loss state
+int      g_consecutiveLosses = 0;
 ENUM_SIGNAL g_lossDirection = SIGNAL_NONE;
 
+//--- Cached indicator values
 double g_fastClosed     = 0.0;
 double g_fastPrevious   = 0.0;
 double g_fastSlopeBase  = 0.0;
@@ -227,7 +232,11 @@ ENUM_SIGNAL GetEntrySignal()
       return SIGNAL_NONE;
 
    const datetime signalBarTime = iTime(_Symbol, InpTradeTimeframe, 1);
-   if(signalBarTime <= 0 || signalBarTime == g_lastSignalBarTime)
+   if(signalBarTime <= 0)
+      return SIGNAL_NONE;
+
+   // Prevent duplicate signals from same bar
+   if(signalBarTime == g_lastSignalBarTime)
       return SIGNAL_NONE;
 
    const bool buyCross  = (g_fastPrevious <= g_slowPrevious && g_fastClosed > g_slowClosed);
@@ -239,13 +248,11 @@ ENUM_SIGNAL GetEntrySignal()
    // FRESH CROSSOVER ENTRIES (bypass reentry cooldown)
    if(buyCross && CanOpenTrade(SIGNAL_BUY) && IsTrendingMarket(SIGNAL_BUY))
    {
-      g_lastSignalBarTime = signalBarTime;
       return SIGNAL_BUY;
    }
 
    if(sellCross && CanOpenTrade(SIGNAL_SELL) && IsTrendingMarket(SIGNAL_SELL))
    {
-      g_lastSignalBarTime = signalBarTime;
       return SIGNAL_SELL;
    }
 
@@ -266,7 +273,6 @@ ENUM_SIGNAL GetEntrySignal()
       emaDistanceNow > emaDistancePrev &&
       !IsExhaustedMove())
    {
-      g_lastSignalBarTime = signalBarTime;
       return SIGNAL_BUY;
    }
 
@@ -277,7 +283,6 @@ ENUM_SIGNAL GetEntrySignal()
       emaDistanceNow > emaDistancePrev &&
       !IsExhaustedMove())
    {
-      g_lastSignalBarTime = signalBarTime;
       return SIGNAL_SELL;
    }
 
@@ -290,8 +295,8 @@ bool IsExhaustedMove()
    if(!InpUseExhaustionFilter || InpExhaustionATRMultiplier <= 0.0 || g_atrClosed <= 0.0)
       return false;
 
-   double highPrev = iHigh(_Symbol, InpTradeTimeframe, 1);
-   double lowPrev = iLow(_Symbol, InpTradeTimeframe, 1);
+   const double highPrev = iHigh(_Symbol, InpTradeTimeframe, 1);
+   const double lowPrev = iLow(_Symbol, InpTradeTimeframe, 1);
 
    if(highPrev <= 0 || lowPrev <= 0 || highPrev < lowPrev)
       return false;
@@ -348,37 +353,41 @@ bool CanOpenTrade(const ENUM_SIGNAL direction)
 bool OpenBuy()
 {
    const double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(ask <= 0.0)
+      return false;
+
    const double sl  = NormalizePrice(ask - ValidStopDistance(InpATR_SL_Multiplier * g_atrClosed));
    const double lot = NormalizeLot(CalculateLot(ask - sl));
 
    if(lot <= 0.0 || sl <= 0.0)
       return false;
 
-   if(SendOrderWithRetry(ORDER_TYPE_BUY, lot, sl))
-   {
-      RegisterEntry(SIGNAL_BUY);
-      return true;
-   }
+   if(!SendOrderWithRetry(ORDER_TYPE_BUY, lot, sl))
+      return false;
 
-   return false;
+   // SINGLE point of entry registration
+   RegisterEntry(SIGNAL_BUY);
+   return true;
 }
 
 bool OpenSell()
 {
    const double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(bid <= 0.0)
+      return false;
+
    const double sl  = NormalizePrice(bid + ValidStopDistance(InpATR_SL_Multiplier * g_atrClosed));
    const double lot = NormalizeLot(CalculateLot(sl - bid));
 
    if(lot <= 0.0 || sl <= 0.0)
       return false;
 
-   if(SendOrderWithRetry(ORDER_TYPE_SELL, lot, sl))
-   {
-      RegisterEntry(SIGNAL_SELL);
-      return true;
-   }
+   if(!SendOrderWithRetry(ORDER_TYPE_SELL, lot, sl))
+      return false;
 
-   return false;
+   // SINGLE point of entry registration
+   RegisterEntry(SIGNAL_SELL);
+   return true;
 }
 
 void ManageBreakeven()
@@ -473,7 +482,10 @@ void ManageExit()
 
       const long type = PositionGetInteger(POSITION_TYPE);
       if((type == POSITION_TYPE_BUY && sellCross) || (type == POSITION_TYPE_SELL && buyCross))
+      {
          ClosePositionWithRetry(ticket);
+         break; // Exit only one position per bar
+      }
    }
 }
 
@@ -490,17 +502,17 @@ bool IsNewBar()
 bool RefreshSignalCache()
 {
    const int need = InpSlopeLookbackBars + 2;
-   double fast[];
-   double slow[];
-   double atr[];
-   double htf1Fast[];
-   double htf1Slow[];
-   double htf2Fast[];
-   double htf2Slow[];
-   double lossFast1[];
-   double lossSlow1[];
-   double lossFast2[];
-   double lossSlow2[];
+   double fast[5];
+   double slow[5];
+   double atr[1];
+   double htf1Fast[1];
+   double htf1Slow[1];
+   double htf2Fast[1];
+   double htf2Slow[1];
+   double lossFast1[1];
+   double lossSlow1[1];
+   double lossFast2[1];
+   double lossSlow2[1];
 
    ArraySetAsSeries(fast, true);
    ArraySetAsSeries(slow, true);
@@ -610,16 +622,22 @@ void UpdateConsecutiveLosses()
       return;
 
    const datetime now = TimeCurrent();
-   const datetime from = (g_lastDealCheckTime > 0) ? g_lastDealCheckTime - 60 : now - 86400;
-
-   if(!HistorySelect(from, now))
+   
+   // Check for new closed deals only within the last hour
+   if(!HistorySelect(now - 3600, now))
       return;
 
    const int total = HistoryDealsTotal();
+   
    for(int i = total - 1; i >= 0; i--)
    {
       const ulong ticket = HistoryDealGetTicket(i);
-      if(ticket == 0 || ticket == g_lastProcessedDealTicket)
+      if(ticket == 0)
+         continue;
+
+      // Skip if already processed (based on deal time)
+      const datetime dealTime = (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
+      if(dealTime <= g_lastProcessedDealTime)
          continue;
 
       if(HistoryDealGetString(ticket, DEAL_SYMBOL) != _Symbol)
@@ -631,12 +649,16 @@ void UpdateConsecutiveLosses()
       if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT)
          continue;
 
+      // Derive position direction from deal TYPE
+      // If we SOLD to close, the original position was BUY
+      // If we BOUGHT to close, the original position was SELL
       const long dealType = HistoryDealGetInteger(ticket, DEAL_TYPE);
       ENUM_SIGNAL closedDirection = SIGNAL_NONE;
+      
       if(dealType == DEAL_TYPE_SELL)
-         closedDirection = SIGNAL_BUY;
+         closedDirection = SIGNAL_BUY;   // We sold to close a long
       else if(dealType == DEAL_TYPE_BUY)
-         closedDirection = SIGNAL_SELL;
+         closedDirection = SIGNAL_SELL;  // We bought to close a short
 
       if(closedDirection == SIGNAL_NONE)
          continue;
@@ -645,8 +667,7 @@ void UpdateConsecutiveLosses()
                             HistoryDealGetDouble(ticket, DEAL_SWAP) +
                             HistoryDealGetDouble(ticket, DEAL_COMMISSION);
 
-      g_lastProcessedDealTicket = ticket;
-      g_lastDealCheckTime = now;
+      g_lastProcessedDealTime = dealTime;
 
       if(profit < 0.0)
       {
@@ -657,10 +678,20 @@ void UpdateConsecutiveLosses()
             g_lossDirection = closedDirection;
             g_consecutiveLosses = 1;
          }
+
+         if(InpEnableLogs)
+            PrintFormat("Loss detected: Direction=%d, Consecutive=%d, Profit=%.2f",
+                        closedDirection, g_consecutiveLosses, profit);
+      }
+      else if(profit > 0.0)
+      {
+         // Win: reset consecutive loss tracking
+         if(InpEnableLogs)
+            PrintFormat("Win detected: Profit=%.2f, resetting loss counter", profit);
+         g_consecutiveLosses = 0;
+         g_lossDirection = SIGNAL_NONE;
       }
    }
-
-   g_lastDealCheckTime = now;
 }
 
 void ResetLossCounterOnTrendChange()
@@ -745,7 +776,13 @@ bool IsManagedPosition(const ulong ticket)
 
 bool SpreadOK()
 {
-   const long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   const double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   const double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   
+   if(bid <= 0.0 || ask <= 0.0 || ask < bid)
+      return false;
+
+   const double spread = (ask - bid) / _Point;
    return (spread > 0 && spread <= InpMaxSpreadPoints);
 }
 
@@ -810,8 +847,6 @@ bool SendOrderWithRetry(const ENUM_ORDER_TYPE orderType, const double lot, const
       {
          if(InpEnableLogs)
             PrintFormat("Order blocked by spread spike. Attempt %d/%d", attempt, InpMaxTradeRetries);
-         if(attempt < MathMax(1, InpMaxTradeRetries))
-            Sleep(InpTradeRetryDelayMs);
          continue;
       }
 
@@ -827,8 +862,6 @@ bool SendOrderWithRetry(const ENUM_ORDER_TYPE orderType, const double lot, const
       if(InpEnableLogs)
          PrintFormat("Order failed. Attempt %d/%d, retcode=%u, error=%d",
                      attempt, InpMaxTradeRetries, trade.ResultRetcode(), GetLastError());
-
-      Sleep(InpTradeRetryDelayMs);
    }
 
    return false;
@@ -845,8 +878,6 @@ bool ModifyPositionWithRetry(const ulong ticket, const double sl, const double t
       if(InpEnableLogs)
          PrintFormat("Modify failed. Ticket=%I64u, attempt=%d/%d, retcode=%u, error=%d",
                      ticket, attempt, InpMaxTradeRetries, trade.ResultRetcode(), GetLastError());
-
-      Sleep(InpTradeRetryDelayMs);
    }
 
    return false;
@@ -863,8 +894,6 @@ bool ClosePositionWithRetry(const ulong ticket)
       if(InpEnableLogs)
          PrintFormat("Close failed. Ticket=%I64u, attempt=%d/%d, retcode=%u, error=%d",
                      ticket, attempt, InpMaxTradeRetries, trade.ResultRetcode(), GetLastError());
-
-      Sleep(InpTradeRetryDelayMs);
    }
 
    return false;
@@ -872,9 +901,14 @@ bool ClosePositionWithRetry(const ulong ticket)
 
 void RegisterEntry(const ENUM_SIGNAL signal)
 {
+   // SINGLE point of truth for entry state updates
    g_lastEntrySignal  = signal;
    g_lastEntryBarTime = iTime(_Symbol, InpTradeTimeframe, 1);
+   g_lastSignalBarTime = g_lastEntryBarTime; // Mark signal as processed
    g_cooldownUntil    = TimeCurrent() + InpCooldownMinutes * 60;
+
+   if(InpEnableLogs)
+      PrintFormat("Entry registered: Signal=%d, BarTime=%d", signal, (int)g_lastEntryBarTime);
 }
 
 double CalculateLot(const double slDistance)
@@ -909,7 +943,8 @@ double NormalizeLot(const double lot)
    if(step <= 0.0)
       return 0.0;
 
-   double normalized = MathFloor(lot / step) * step;
+   // Avoid floating-point precision errors
+   double normalized = MathFloor(lot / step + 1e-10) * step;
    normalized = MathMax(minLot, MathMin(maxLot, normalized));
 
    const int digits = (int)MathMax(0, MathRound(-MathLog10(step)));
