@@ -3,8 +3,8 @@
 //|              Lightweight EMA 5/13 + ATR scalper for XAUUSD M5   |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.21"
-#property description "Refined XAUUSD M5 scalper: EMA 5/13 closed-candle cross, MTF trend confirmation, session filter, ATR protection. Momentum & exhaustion filters added."
+#property version   "1.22"
+#property description "Simple XAUUSD M5 scalper: EMA 5/13 closed-candle cross, MTF trend confirmation, session filter, ATR protection. Continuation-trend focused."
 
 #include <Trade/Trade.mqh>
 
@@ -60,11 +60,8 @@ input int              InpMinSLModifyStepPoints    = 20;
 
 //--- Safety and reentry
 input bool             InpAllowContinuationReentry = true;
-input bool             InpUsePullbackReentryFilter   = true;
-input bool             InpUseMomentumWeakeningFilter = true;
-input double           InpMomentumWeakeningRatio     = 0.60;
-input bool             InpUseExhaustionFilter        = true;
-input double           InpExhaustionATRMultiplier    = 2.00;
+input bool             InpUseExhaustionFilter      = true;
+input double           InpExhaustionATRMultiplier  = 2.5;
 input int              InpMinBarsBetweenEntries    = 3;
 input int              InpCooldownMinutes          = 5;
 input int              InpMaxSpreadPoints          = 250;
@@ -74,7 +71,7 @@ input int              InpTradeRetryDelayMs        = 200;
 input bool             InpEnableLogs               = false;
 
 //--- Anti consecutive loss protection
-input bool             InpUseAntiLossProtection    = true;
+input bool             InpUseAntiLossProtection    = false;
 input int              InpMaxConsecutiveLosses     = 3;
 input bool             InpUseMTFLossReset          = true;
 input ENUM_TIMEFRAMES  InpLossResetTF1             = PERIOD_M15;
@@ -111,13 +108,10 @@ ENUM_SIGNAL g_lossDirection = SIGNAL_NONE;
 double g_fastClosed     = 0.0;
 double g_fastPrevious   = 0.0;
 double g_fastSlopeBase  = 0.0;
-double g_fastPreviousPrevious = 0.0;
 double g_slowClosed     = 0.0;
 double g_slowPrevious   = 0.0;
 double g_slowSlopeBase  = 0.0;
-double g_slowPreviousPrevious = 0.0;
 double g_atrClosed      = 0.0;
-double g_atrPrevious    = 0.0;
 double g_htf1FastClosed = 0.0;
 double g_htf1SlowClosed = 0.0;
 double g_htf2FastClosed = 0.0;
@@ -226,7 +220,7 @@ void OnTick()
       OpenSell();
 }
 
-// ======================== REFINED ENTRY LOGIC ========================
+// ======================== ENTRY SIGNAL LOGIC ========================
 ENUM_SIGNAL GetEntrySignal()
 {
    if(!g_cacheReady)
@@ -239,11 +233,10 @@ ENUM_SIGNAL GetEntrySignal()
    const bool buyCross  = (g_fastPrevious <= g_slowPrevious && g_fastClosed > g_slowClosed);
    const bool sellCross = (g_fastPrevious >= g_slowPrevious && g_fastClosed < g_slowClosed);
 
-   // Absolute strict: main and reentry both must BLOCK if max trades reached
    if(CountOpenPositions() >= InpMaxOpenTrades)
       return SIGNAL_NONE;
 
-   // FRESH CROSSOVER ENTRIES (no reentry cooldown restriction)
+   // FRESH CROSSOVER ENTRIES (bypass reentry cooldown)
    if(buyCross && CanOpenTrade(SIGNAL_BUY) && IsTrendingMarket(SIGNAL_BUY))
    {
       g_lastSignalBarTime = signalBarTime;
@@ -256,15 +249,13 @@ ENUM_SIGNAL GetEntrySignal()
       return SIGNAL_SELL;
    }
 
-   // ------ CONTINUATION REENTRY BLOCK (with momentum & exhaustion filters) ------
+   // CONTINUATION REENTRY (EMA expansion only, no extra filters)
    if(!InpAllowContinuationReentry || HasOpenPosition() || !CanReenter())
       return SIGNAL_NONE;
 
-   // Redundant: strict check again for any fast state change between logic blocks
    if(CountOpenPositions() >= InpMaxOpenTrades)
       return SIGNAL_NONE;
 
-   // Only allow reentry if EMA distance is STILL EXPANDING (not shrinking)
    const double emaDistanceNow  = MathAbs(g_fastClosed - g_slowClosed);
    const double emaDistancePrev = MathAbs(g_fastPrevious - g_slowPrevious);
 
@@ -273,8 +264,7 @@ ENUM_SIGNAL GetEntrySignal()
       CanOpenTrade(SIGNAL_BUY) &&
       IsTrendingMarket(SIGNAL_BUY) &&
       emaDistanceNow > emaDistancePrev &&
-      !IsMomentumWeakening(SIGNAL_BUY) &&
-      !IsExhaustedMove(SIGNAL_BUY))
+      !IsExhaustedMove())
    {
       g_lastSignalBarTime = signalBarTime;
       return SIGNAL_BUY;
@@ -285,8 +275,7 @@ ENUM_SIGNAL GetEntrySignal()
       CanOpenTrade(SIGNAL_SELL) &&
       IsTrendingMarket(SIGNAL_SELL) &&
       emaDistanceNow > emaDistancePrev &&
-      !IsMomentumWeakening(SIGNAL_SELL) &&
-      !IsExhaustedMove(SIGNAL_SELL))
+      !IsExhaustedMove())
    {
       g_lastSignalBarTime = signalBarTime;
       return SIGNAL_SELL;
@@ -294,86 +283,23 @@ ENUM_SIGNAL GetEntrySignal()
 
    return SIGNAL_NONE;
 }
-// ======================== /REFINED ENTRY LOGIC END =======================
+// ======================== /ENTRY SIGNAL LOGIC END =======================
 
-bool IsMomentumWeakening(const ENUM_SIGNAL direction)
-{
-   if(!InpUseMomentumWeakeningFilter || InpMomentumWeakeningRatio <= 0.0)
-      return false;
-
-   // Compare current fast EMA slope to previous fast EMA slope
-   const double currentFastSlope = (g_fastClosed - g_fastSlopeBase) / _Point;
-   const double previousFastSlope = (g_fastPrevious - g_fastPreviousPrevious) / _Point;
-
-   if(direction == SIGNAL_BUY)
-   {
-      // BUY: block if current slope is significantly weaker than previous slope
-      if(currentFastSlope > 0 && previousFastSlope > 0)
-      {
-         if(currentFastSlope < previousFastSlope * InpMomentumWeakeningRatio)
-         {
-            if(InpEnableLogs)
-               PrintFormat("BUY blocked: momentum weakening. Current=%.1f, Previous=%.1f, Ratio=%.2f",
-                           currentFastSlope, previousFastSlope, InpMomentumWeakeningRatio);
-            return true;
-         }
-      }
-   }
-   else if(direction == SIGNAL_SELL)
-   {
-      // SELL: block if current slope is significantly weaker (less negative) than previous slope
-      if(currentFastSlope < 0 && previousFastSlope < 0)
-      {
-         if(currentFastSlope > previousFastSlope * InpMomentumWeakeningRatio)
-         {
-            if(InpEnableLogs)
-               PrintFormat("SELL blocked: momentum weakening. Current=%.1f, Previous=%.1f, Ratio=%.2f",
-                           currentFastSlope, previousFastSlope, InpMomentumWeakeningRatio);
-            return true;
-         }
-      }
-   }
-
-   return false;
-}
-
-bool IsExhaustedMove(const ENUM_SIGNAL direction)
+bool IsExhaustedMove()
 {
    if(!InpUseExhaustionFilter || InpExhaustionATRMultiplier <= 0.0 || g_atrClosed <= 0.0)
       return false;
 
-   // Get the previous candle range
-   double highPrev = 0.0, lowPrev = 0.0;
-   if(!GetPreviousCandle(1, highPrev, lowPrev))
+   double highPrev = iHigh(_Symbol, InpTradeTimeframe, 1);
+   double lowPrev = iLow(_Symbol, InpTradeTimeframe, 1);
+
+   if(highPrev <= 0 || lowPrev <= 0 || highPrev < lowPrev)
       return false;
 
    const double candleRange = highPrev - lowPrev;
    const double exhaustionThreshold = InpExhaustionATRMultiplier * g_atrClosed;
 
-   if(candleRange > exhaustionThreshold)
-   {
-      if(InpEnableLogs)
-      {
-         if(direction == SIGNAL_BUY)
-            PrintFormat("BUY blocked: exhaustion detected. Range=%.1f pts, Threshold=%.1f pts",
-                        candleRange / _Point, exhaustionThreshold / _Point);
-         else
-            PrintFormat("SELL blocked: exhaustion detected. Range=%.1f pts, Threshold=%.1f pts",
-                        candleRange / _Point, exhaustionThreshold / _Point);
-      }
-      return true;
-   }
-
-   return false;
-}
-
-bool GetPreviousCandle(const int shift, double &high, double &low)
-{
-   // Get OHLC for bar at given shift
-   high = iHigh(_Symbol, InpTradeTimeframe, shift);
-   low = iLow(_Symbol, InpTradeTimeframe, shift);
-
-   return (high > 0 && low > 0 && high >= low);
+   return (candleRange > exhaustionThreshold);
 }
 
 bool IsTrendingMarket(const ENUM_SIGNAL direction)
@@ -592,7 +518,7 @@ bool RefreshSignalCache()
       return false;
    if(CopyBuffer(g_slowEmaHandle, 0, 1, need, slow) != need)
       return false;
-   if(CopyBuffer(g_atrHandle, 0, 1, 2, atr) != 2)
+   if(CopyBuffer(g_atrHandle, 0, 1, 1, atr) != 1)
       return false;
 
    if(InpUseMTFConfirmation)
@@ -621,14 +547,11 @@ bool RefreshSignalCache()
 
    g_fastClosed    = fast[0];
    g_fastPrevious  = fast[1];
-   g_fastPreviousPrevious = fast[2];
    g_fastSlopeBase = fast[InpSlopeLookbackBars];
    g_slowClosed    = slow[0];
    g_slowPrevious  = slow[1];
-   g_slowPreviousPrevious = slow[2];
    g_slowSlopeBase = slow[InpSlopeLookbackBars];
    g_atrClosed     = atr[0];
-   g_atrPrevious   = atr[1];
    g_htf1FastClosed = InpUseMTFConfirmation ? htf1Fast[0] : 0.0;
    g_htf1SlowClosed = InpUseMTFConfirmation ? htf1Slow[0] : 0.0;
    g_htf2FastClosed = InpUseMTFConfirmation ? htf2Fast[0] : 0.0;
@@ -735,7 +658,6 @@ void UpdateConsecutiveLosses()
             g_consecutiveLosses = 1;
          }
       }
-      // FIXED: removed premature return; loop continues to process all deals
    }
 
    g_lastDealCheckTime = now;
@@ -884,7 +806,6 @@ bool SendOrderWithRetry(const ENUM_ORDER_TYPE orderType, const double lot, const
    {
       ResetLastError();
 
-      // FIXED: revalidate spread before each retry attempt
       if(!SpreadOK())
       {
          if(InpEnableLogs)
